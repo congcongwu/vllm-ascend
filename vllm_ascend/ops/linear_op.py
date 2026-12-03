@@ -411,6 +411,15 @@ def _get_column_parallel_op(
     prefix, layer
 ) -> MLPColumnParallelOp | DSV4OProjColumnParallelOp | ShardedCPColumnParallelOp | None:
     if enable_dsa_cp() and ("q_b_proj" in prefix or "kv_b_proj" in prefix):
+        # DSA-CP keeps the MLA projections unsharded for the *target* model, whose
+        # attention implementation understands that layout (full heads + CP token
+        # sharding). A speculative draft is a standalone TP-sharded model: its
+        # attention still divides the head count by TP, so it must keep the normal
+        # TP sharding here instead of inheriting the target-only CP layout.
+        from vllm.config import get_current_vllm_config
+
+        if getattr(get_current_vllm_config().model_config, "runner_type", None) == "draft":
+            return None
         return ShardedCPColumnParallelOp(layer)
     if "wo_a" in prefix and oproj_tp_enable():
         return DSV4OProjColumnParallelOp(layer)
