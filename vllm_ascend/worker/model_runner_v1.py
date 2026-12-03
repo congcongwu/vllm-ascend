@@ -4274,7 +4274,10 @@ class NPUModelRunner(GPUModelRunner):
                 active_device_metadata_executor.release()
             self.kvpp.complete_forward()
             if self.use_aux_hidden_state_outputs:
-                hidden_states, _ = outputs
+                # The profiling forward may return a bare hidden-state tensor (aux
+                # capture is wired up later in the real forward path), so keep the
+                # strict 2-tuple assumption out of the memory-sizing path.
+                hidden_states = outputs[0] if isinstance(outputs, (tuple, list)) else outputs
             else:
                 hidden_states = outputs
             dummy_compute_logits(hidden_states)
