@@ -27,7 +27,13 @@ from vllm.model_executor.models.deepseek_eagle3 import Eagle3DeepseekV2ForCausal
 from vllm.model_executor.models.llama_eagle3 import Eagle3LlamaForCausalLM
 from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
 from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkForCausalLM
-from vllm.models.kimi_k3.nvidia.dspark_mla import K3DSparkForCausalLM
+# optional-kimi-import: the Kimi draft module pulls flash_linear_attention, which
+# queries the Triton driver for its target at import time. On A5 that call fails
+# with SystemError before the NPU is initialized, so keep the import optional.
+try:
+    from vllm.models.kimi_k3.nvidia.dspark_mla import K3DSparkForCausalLM
+except Exception:  # noqa: BLE001
+    K3DSparkForCausalLM = None
 from vllm.triton_utils import HAS_TRITON, triton
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.attention.backends.utils import CommonAttentionMetadata
@@ -81,11 +87,12 @@ _HIDDEN_STATE_DRAFTER_TYPES: tuple[type, ...] = (
     Eagle3LlamaForCausalLM,
     DFlashQwen3ForCausalLM,
     Qwen3DSparkForCausalLM,
-    K3DSparkForCausalLM,
     Eagle3VwnLlamaForCausalLM,
     Eagle3DeepseekV2ForCausalLM,
     DSparkDeepseekV4ForCausalLM,
 )
+if K3DSparkForCausalLM is not None:
+    _HIDDEN_STATE_DRAFTER_TYPES = (*_HIDDEN_STATE_DRAFTER_TYPES, K3DSparkForCausalLM)
 
 # DeepSeek V4.1 is skipped on Triton-less builds such as 310P (newer main's
 # sparse_mqa_logits calls tl.constexpr at module scope, crashing the import).

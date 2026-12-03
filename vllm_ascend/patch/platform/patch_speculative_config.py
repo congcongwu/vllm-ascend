@@ -261,3 +261,24 @@ ModelConfig.verify_with_parallel_config = _ascend_verify_with_parallel_config
 
 if "glm5_next_mtp" not in get_args(speculative_config.MTPModelTypes):
     speculative_config.MTPModelTypes = Literal[(*get_args(speculative_config.MTPModelTypes), "glm5_next_mtp")]
+
+
+# --- GLM MLA DSpark: keep Glm5DSparkForCausalLM through the speculators converter ---
+# vLLM's update_dspark() whitelists only the Qwen3 architectures and rewrites every
+# other DSpark draft to Qwen3DSparkModel (GQA), which cannot load GLM MLA weights.
+# Patch the converter table itself so it also covers construction paths that do not
+# go through the hf_config_override shim above.
+from vllm.transformers_utils.configs.speculators import algos as _spec_algos
+
+_orig_update_dspark = _spec_algos.update_dspark
+
+
+def _update_dspark_with_glm(config_dict, pre_trained_config):
+    _orig_update_dspark(config_dict=config_dict, pre_trained_config=pre_trained_config)
+    tlc = config_dict.get("transformer_layer_config") or {}
+    archs = config_dict.get("architectures") or []
+    if "Glm5DSparkForCausalLM" in archs or (tlc.get("model_type") or "") == "glm5_dspark":
+        pre_trained_config["architectures"] = ["Glm5DSparkForCausalLM"]
+
+
+_spec_algos.SUPPORTED_SPECULATORS_TYPES["dspark"] = _update_dspark_with_glm
