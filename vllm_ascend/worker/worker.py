@@ -142,6 +142,17 @@ class NPUWorker(WorkerBase):
         # register patch for vllm
         from vllm_ascend.utils import adapt_patch
 
+        # npu-early-init: some vllm-ascend model/patch modules query the Triton
+        # driver at import time (get_arch), which fails with SystemError on A5
+        # until the NPU device is initialized. Do it before applying patches.
+        try:
+            import torch_npu  # noqa: F401
+            import torch as _torch
+
+            if hasattr(_torch, "npu") and hasattr(_torch.npu, "init"):
+                _torch.npu.init()
+        except Exception:  # noqa: BLE001
+            pass
         adapt_patch()
 
         # Register ops when worker init.
