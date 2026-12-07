@@ -783,6 +783,22 @@ class NPUModelRunner(GPUModelRunner):
             return True
         return eagle_config.get("use_aux_hidden_state", True)
 
+    def _should_configure_aux_hidden_states(self, pp_world_size: int) -> bool:
+        """Whether the target must capture aux hidden states for the drafter.
+
+        With PP>1 the capture layers must be configured explicitly, and only
+        methods that consume aux states need them.  DSpark consumes the same
+        capture as EAGLE3, but ``_eagle3_uses_aux_hidden_state`` only matches
+        ``method == "eagle3"``.  Without this the last PP stage captures
+        nothing and returns a bare hidden-state tensor, which the runner then
+        fails to unpack into ``(hidden_states, aux_hidden_states)``.
+        """
+        if pp_world_size == 1:
+            return self.use_aux_hidden_state_outputs
+        if self._eagle3_uses_aux_hidden_state():
+            return True
+        return self.speculative_config is not None and self.speculative_config.use_dspark()
+
     def _get_eagle3_aux_layers_from_config(self) -> tuple[int, ...] | None:
         layer_ids = super()._get_eagle3_aux_layers_from_config()
         if layer_ids:
@@ -4424,11 +4440,7 @@ class NPUModelRunner(GPUModelRunner):
                     self.drafter.load_model(self.model)
 
             pp_group = get_pp_group()
-            should_configure_aux_hidden_states = (
-                self.use_aux_hidden_state_outputs
-                if pp_group.world_size == 1
-                else self._eagle3_uses_aux_hidden_state()
-            )
+            should_configure_aux_hidden_states = self._should_configure_aux_hidden_states(pp_group.world_size)
             if should_configure_aux_hidden_states:
                 from vllm.model_executor.models.interfaces import supports_eagle3
 

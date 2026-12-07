@@ -838,6 +838,35 @@ class TestDSparkAuxCaptureMode(unittest.TestCase):
 
         self.assertFalse(runner._draft_uses_qwen3_gqa_dspark())
 
+    def _build_aux_runner(self, *, use_aux: bool, use_dspark: bool, eagle3_aux: bool):
+        runner = NPUModelRunner.__new__(NPUModelRunner)
+        runner.use_aux_hidden_state_outputs = use_aux
+        runner.speculative_config = SimpleNamespace(use_dspark=MagicMock(return_value=use_dspark))
+        runner._eagle3_uses_aux_hidden_state = MagicMock(return_value=eagle3_aux)
+        return runner
+
+    def test_pp_dspark_configures_aux_capture(self):
+        # Guard: PP>1 + DSpark used to fall through to the eagle3-only check,
+        # leaving aux_hidden_state_layers empty on the last PP stage.
+        runner = self._build_aux_runner(use_aux=True, use_dspark=True, eagle3_aux=False)
+
+        self.assertTrue(runner._should_configure_aux_hidden_states(4))
+
+    def test_pp_eagle3_still_configures_aux_capture(self):
+        runner = self._build_aux_runner(use_aux=True, use_dspark=False, eagle3_aux=True)
+
+        self.assertTrue(runner._should_configure_aux_hidden_states(4))
+
+    def test_pp_other_spec_method_skips_aux_capture(self):
+        runner = self._build_aux_runner(use_aux=True, use_dspark=False, eagle3_aux=False)
+
+        self.assertFalse(runner._should_configure_aux_hidden_states(4))
+
+    def test_single_pp_uses_runner_flag(self):
+        runner = self._build_aux_runner(use_aux=True, use_dspark=False, eagle3_aux=False)
+
+        self.assertTrue(runner._should_configure_aux_hidden_states(1))
+
 
 class TestDrafterMaxModelLen(unittest.TestCase):
     def _build_runner(

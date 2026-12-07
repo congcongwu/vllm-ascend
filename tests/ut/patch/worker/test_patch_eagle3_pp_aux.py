@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn as nn
+from vllm.model_executor.models.deepseek_v2 import DeepseekV2Model
 from vllm.model_executor.models.interfaces import EagleModelMixin
 from vllm.sequence import IntermediateTensors
 
@@ -288,6 +289,21 @@ def test_patch_accepts_eagle_mixin_model(supports_aux_hidden_states_over_pp):
     )
 
     assert set(result.tensors) == {"hidden_states", "residual", "aux_layer_0"}
+
+
+def test_patch_skips_legacy_deepseek_forward_on_new_pp(monkeypatch):
+    # Guard: 0.30 DeepseekV2Model already relays aux states through
+    # pp_transport; the legacy forward's third positional arg is kv_caches and
+    # would turn intermediate_tensors into None.
+    model = DeepseekV2Model.__new__(DeepseekV2Model)
+    monkeypatch.setattr(
+        "vllm_ascend.worker.v2.pp_transport.use_legacy_spec_pp",
+        lambda: False,
+    )
+
+    assert eagle3_pp_aux.patch_eagle3_pp_aux_propagation(model) is True
+    assert not getattr(model, "_eagle3_pp_aux_forward_patched", False)
+    assert not getattr(model, "_eagle3_pp_aux_make_empty_patched", False)
 
 
 def test_patch_preserves_minimax_m3_native_pp_methods():

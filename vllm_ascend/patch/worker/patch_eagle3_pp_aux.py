@@ -212,11 +212,25 @@ def patch_eagle3_pp_aux_propagation(inner_model: nn.Module) -> bool:
     from vllm.model_executor.models.interfaces import EagleModelMixin
 
     from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3Model
+    from vllm_ascend.worker.v2.pp_transport import use_legacy_spec_pp
 
     # TODO: Remove this patch after MiniMax-M2.7 is sunset.
     # MiniMax-M3 already propagates auxiliary hidden states across PP stages.
     if isinstance(inner_model, MiniMaxM3Model):
         return False
+
+    if isinstance(inner_model, DeepseekV2Model) and not use_legacy_spec_pp():
+        # 0.30+ ships the aux relay in DeepseekV2Model itself (installed by
+        # patch_deepseek_v2), and its forward takes
+        # (input_ids, positions, intermediate_tensors, inputs_embeds).  The
+        # legacy forward below still has the 0.28/0.29 signature whose third
+        # positional argument is kv_caches; installing it would shift
+        # intermediate_tensors out of position and break PP profile runs.
+        logger.info(
+            "Skipping legacy Eagle3 PP aux forward for %s on 0.30+.",
+            type(inner_model).__name__,
+        )
+        return True
 
     if isinstance(inner_model, DeepseekV2Model):
         make_forward = _make_deepseek_v2_forward
