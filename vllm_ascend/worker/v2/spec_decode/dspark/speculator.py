@@ -23,6 +23,7 @@ import torch
 from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dcp_group
+from vllm.logger import logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -35,6 +36,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_lay
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.utils import DeferredDraftSeqLens
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
     initialize_draft_context_chunk,
@@ -57,6 +59,7 @@ from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
 
 class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     _speculator_name = "DSpark"
+    _defer_draft_lens = False
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
     # the mixin sample_draft alignment is not used; instead load_draft_model
     # wraps the draft model's compute_draft_logits to pad the LM-head input to
@@ -253,10 +256,39 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 self.attn_architecture = "GQA"
             else:
                 self.attn_architecture = None
+            self._configure_deferred_draft_lens(backend)
             dflash_speculator.prepare_dflash_inputs = prepare_dflash_inputs_factory(  # type: ignore[call-arg]
                 self.vllm_config.cache_config.block_size,
                 block_tables,
             )
+
+    def _configure_deferred_draft_lens(self, backend: type[AttentionBackend]) -> None:
+        # Speculators can expose a generic DSpark or Qwen wrapper even for
+        # GLM. Check the verifier and the actual draft attention groups.
+        target = getattr(self.vllm_config, "model_config", None)
+        target_type = getattr(getattr(target, "hf_text_config", None), "model_type", None)
+        draft = getattr(getattr(self, "draft_model_config", None), "hf_config", None)
+        architectures = tuple(getattr(draft, "architectures", None) or ())
+        glm_draft = "Glm5DSparkForCausalLM" in architectures or (
+            target_type == "glm_moe_dsa"
+            and any(name in ("DSparkDraftModel", "Qwen3DSparkModel") for name in architectures)
+        )
+        group_backends = {group.backend for groups in self.attn_groups for group in groups}
+        native_mla = backend is AscendMLABackend and group_backends == {AscendMLABackend}
+        self._defer_draft_lens = glm_draft and native_mla and not self.use_dcp and not self.replicated_pcp
+        logger.info_once(
+            "DSpark deferred KV lengths: eligible=%s target=%s draft=%s model=%s "
+            "backend=%s native_mla=%s dcp=%s replicated_pcp=%s",
+            self._defer_draft_lens,
+            target_type,
+            architectures,
+            type(getattr(self, "model", None)).__name__,
+            backend.__name__,
+            native_mla,
+            getattr(self, "use_dcp", None),
+            getattr(self, "replicated_pcp", None),
+            scope="process",
+        )
 
     def _prepare_draft_dcp_metadata_inputs(
         self, num_reqs: int, num_reqs_padded: int, step: int
@@ -268,9 +300,8 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 # optimistic upper bound includes rejected/lookahead tokens;
                 # adding the draft width again exposes unwritten cache slots
                 # to the non-causal block. Read the lengths produced alongside
-                # the actual draft positions instead. One batched blocking
-                # transfer is required until FIA accepts device-side lengths;
-                # this runs before forward/graph replay, not inside capture.
+                # the actual draft positions instead. Graph replay and backends
+                # without deferred length support need a ready CPU view here.
                 seq_lens_cpu = torch.zeros(num_reqs_padded, dtype=torch.int32)
                 seq_lens_cpu[:num_reqs].copy_(self.input_buffers.seq_lens[:num_reqs])
                 return seq_lens_cpu, is_prefilling
@@ -349,7 +380,20 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         # The draft forward may process padded inputs outside FULL graphs, but
         # attention only consumes the tokens owned by real requests there.
         num_tokens = batch_desc.num_tokens if batch_desc.cg_mode == CUDAGraphMode.FULL else int(query_start_loc_np[-1])
-        seq_lens_cpu, is_prefilling = self._prepare_draft_dcp_metadata_inputs(num_reqs, num_reqs_padded, step)
+        deferred = None
+        if (
+            self._defer_draft_lens
+            and batch_desc.cg_mode == CUDAGraphMode.NONE
+            and num_reqs > 0
+            and dcp_local_seq_lens is None
+        ):
+            # Record on the producer stream before enqueuing RoPE, embeddings
+            # and first-layer projections. Only FIA needs the host values.
+            deferred = DeferredDraftSeqLens(self.input_buffers.seq_lens, num_reqs, num_reqs_padded)
+            seq_lens_cpu = None
+            is_prefilling = torch.zeros(num_reqs_padded, dtype=torch.bool)
+        else:
+            seq_lens_cpu, is_prefilling = self._prepare_draft_dcp_metadata_inputs(num_reqs, num_reqs_padded, step)
         with (
             build_attn_metadata_wrapper(),
             build_attn_metadata_factory(
@@ -357,6 +401,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 num_tokens,
                 is_prefilling=is_prefilling,
                 seq_lens_cpu=seq_lens_cpu,
+                deferred_draft_lens=deferred,
                 attn_state=AscendAttentionState.ChunkedPrefill,
                 parallel_config=self.attn_vllm_config.parallel_config,
             ),

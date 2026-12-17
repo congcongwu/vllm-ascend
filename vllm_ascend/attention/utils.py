@@ -13,6 +13,7 @@ from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.speculative import SpeculativeConfig
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group, is_v1_kv_transfer_group
 from vllm.forward_context import ForwardContext, get_forward_context
+from vllm.logger import logger
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import get_dtype_size
@@ -466,6 +467,30 @@ class AscendDCPMetadata:
     draft_base_seq_lens: torch.Tensor | None = None
 
 
+class DeferredDraftSeqLens:
+    """One eager draft step's D2H copy, shared across its MLA cache groups."""
+
+    def __init__(self, lengths: torch.Tensor, num_reqs: int, num_reqs_padded: int):
+        # Keep ownership with this step so another batch cannot overwrite a
+        # pending transfer. Only copy live rows, never stale lookahead slots.
+        self.host = torch.zeros(num_reqs_padded, dtype=torch.int32, device="cpu", pin_memory=True)
+        self._ready = torch.npu.Event()
+        self.host[:num_reqs].copy_(lengths[:num_reqs], non_blocking=True)
+        self._ready.record()
+        self._values: list[int] | None = None
+
+    def resolve(self, *, at_attention: bool = False) -> list[int]:
+        if self._values is None:
+            self._ready.synchronize()
+            self._values = self.host.tolist()
+            logger.info_once(
+                "DSpark deferred KV lengths: first_consumer=%s",
+                "eager_mla" if at_attention else "metadata",
+                scope="process",
+            )
+        return self._values
+
+
 @dataclass
 class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     """
@@ -542,8 +567,16 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     pcp_context: "AscendPCPAttentionContext | None" = None
     pcp_cache_group_idx: int | None = None
 
+    # When set, seq_lens_cpu is a pending D2H destination. Only create
+    # views until the eager MLA consumer resolves the event.
+    deferred_draft_lens: DeferredDraftSeqLens | None = None
+
     # TODO: Remove it when vLLM no longer uses this function.
     def unpadded(self, num_actual_tokens: int, num_actual_reqs: int) -> "AscendCommonAttentionMetadata":
+        # The sliced metadata does not carry the parent's completion event.
+        if self.deferred_draft_lens is not None:
+            self.deferred_draft_lens.resolve()
+
         # This only use to eagle now. It will be use to enforce_eager in future.
         # Helper to slice optional per-request tensors to ``num_actual_reqs``.
         def _slice_reqs(x):

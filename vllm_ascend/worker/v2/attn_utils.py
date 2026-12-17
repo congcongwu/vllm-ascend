@@ -73,6 +73,7 @@ from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
+    DeferredDraftSeqLens,
     get_sfa_qsfa_packed_head_dim,
     get_tq_fused_slot_bytes,
     requires_contiguous_pa_kv_cache,
@@ -475,21 +476,21 @@ def build_attn_metadata(
     copy_sfa_restore_tails: bool = False,
     draft_layer_names: set[str] | None = None,
     common_metadata_callback=None,
+    deferred_draft_lens: DeferredDraftSeqLens | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
     if skip_ring_state_update is None:
         skip_ring_state_update = ring_state_update_skipped()
-    if seq_lens_np is None:
-        if seq_lens_cpu_upper_bound is not None:
-            # FIA needs a CPU-side seq_lens upper bound for each request when
-            # speculative decoding does not provide exact CPU sequence lengths.
-            seq_lens_np = seq_lens_cpu_upper_bound[:num_reqs].numpy()
-        else:
-            # The batch maximum is a looser bound and can further reduce
-            # FIA accuracy by overstating individual KV sequence lengths.
-            seq_lens_np = np.full(num_reqs, max_seq_len, dtype=np.int32)
-
-    seq_lens_cpu = torch.from_numpy(seq_lens_np)[:num_reqs]
+    if deferred_draft_lens is not None:
+        seq_lens_cpu = deferred_draft_lens.host
+    else:
+        if seq_lens_np is None:
+            if seq_lens_cpu_upper_bound is not None:
+                # FIA needs per-request bounds when exact host lengths are unavailable.
+                seq_lens_np = seq_lens_cpu_upper_bound[:num_reqs].numpy()
+            else:
+                seq_lens_np = np.full(num_reqs, max_seq_len, dtype=np.int32)
+        seq_lens_cpu = torch.from_numpy(seq_lens_np)[:num_reqs]
     if seq_lens_cpu_upper_bound is None:
         # seq_lens_cpu is already an upper bound (possibly exact), so reuse it
         # when no separate CPU upper bound was supplied.
@@ -606,6 +607,7 @@ def build_attn_metadata(
             dcp_local_seq_lens_cpu=dcp_local_seq_lens_cpu,
             pcp_context=pcp_context,
             pcp_cache_group_idx=i if pcp_context is not None else None,
+            deferred_draft_lens=deferred_draft_lens,
             **common_attn_metadata_extra_kwargs,
         )
         if common_metadata_callback is not None:
@@ -2245,6 +2247,7 @@ def build_attn_metadata_factory(
     attn_state=None,
     parallel_config=None,
     offload_kwargs=None,
+    deferred_draft_lens: DeferredDraftSeqLens | None = None,
 ):
     """Wrap build_attn_metadata with Ascend draft-model context.
 
@@ -2263,6 +2266,8 @@ def build_attn_metadata_factory(
         kwargs["parallel_config"] = parallel_config
         if seq_lens_cpu is not None:
             kwargs["seq_lens_np"] = seq_lens_cpu.numpy()
+        if deferred_draft_lens is not None:
+            kwargs["deferred_draft_lens"] = deferred_draft_lens
         if offload_kwargs is not None:
             kwargs.update(offload_kwargs)
         return raw(*args, **kwargs)
