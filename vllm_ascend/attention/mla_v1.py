@@ -35,7 +35,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
     is_pcp_decode_sharding_enabled,
 )
-from vllm_ascend.attention.dspark_history_window import restrict_draft_history
+from vllm_ascend.attention.dspark_history_window import DraftHistoryWorkspace, restrict_draft_history
 from vllm_ascend.attention.flashmla import (
     FLASHMLA_QK_DIM,
     FLASHMLA_V_DIM,
@@ -223,6 +223,8 @@ class AscendMLADecodeMetadata:
     # not need it.
     nope_zero_rope_cache: dict[tuple, torch.Tensor] | None = None
     deferred_draft_lens: DeferredDraftSeqLens | None = None
+    draft_history_workspace: DraftHistoryWorkspace | None = None
+    draft_history_step: object | None = None
 
     def resolve_draft_lens(self) -> None:
         """Materialize the exact post-rejection lengths once before eager FIA."""
@@ -302,6 +304,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
     """
 
     decode_metadata_cls: type[AscendMLADecodeMetadata] = AscendMLADecodeMetadata
+    _draft_history_workspace: DraftHistoryWorkspace | None = None
 
     def __init__(
         self,
@@ -914,6 +917,12 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         )
         if deferred is not None:
             decode_metadata.deferred_draft_lens = deferred
+            # Only the V2 eager GLM path receives this workspace. Each group
+            # shares one decode metadata instance across its draft layers.
+            if self._draft_history_workspace is None:
+                self._draft_history_workspace = DraftHistoryWorkspace()
+            decode_metadata.draft_history_workspace = self._draft_history_workspace
+            decode_metadata.draft_history_step = object()
         return decode_metadata
 
     def build_for_cudagraph_capture(
@@ -2950,7 +2959,12 @@ class AscendMLAImpl(MLAAttentionImpl):
                 raise ValueError(
                     "GLM draft_history_window requires eager, non-causal ND MLA without DCP or quantized draft KV."
                 )
-            common_kwargs = restrict_draft_history(common_kwargs, draft_history_window)
+            common_kwargs = restrict_draft_history(
+                common_kwargs,
+                draft_history_window,
+                workspace=decode_meta.draft_history_workspace,
+                step=decode_meta.draft_history_step,
+            )
         window_args = {}
         if getattr(self, "sliding_window", None) is not None:
             # The training window includes the current key. FIA pre_tokens

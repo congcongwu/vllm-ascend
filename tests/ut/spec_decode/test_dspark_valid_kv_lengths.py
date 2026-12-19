@@ -224,7 +224,7 @@ def test_eager_glm_waits_once_at_first_fia_after_metadata_build(monkeypatch, len
     builder.metadata_cls = mla.AscendMLAMetadata
     builder.model_config = SimpleNamespace(get_head_size=lambda: 4)
     builder.attn_mask_builder = SimpleNamespace(get_splitfuse_attn_mask=lambda: None)
-    group = SimpleNamespace(layer_names=["draft.0", "draft.1"], get_metadata_builder=lambda _: builder)
+    group = SimpleNamespace(layer_names=[f"draft.{i}" for i in range(5)], get_metadata_builder=lambda _: builder)
     spec.attn_groups = [[group]]
 
     metadata = spec._build_uniform_attn_metadata(
@@ -265,5 +265,14 @@ def test_eager_glm_waits_once_at_first_fia_after_metadata_build(monkeypatch, len
         impl._forward_decode(inputs, 128, metadata[name])
         assert fia.call_args.kwargs["actual_seq_kvlen"] == [expected_kv]
         assert decode.max_seq_lens == length
+    assert fia.call_count == 5
+    first = fia.call_args_list[0].kwargs
+    if length == 22666:
+        assert first["atten_mask"] is not None
+        assert first["block_table"] is not decode.block_table
+        assert decode.seq_lens_list == [length]
+    for call in fia.call_args_list[1:]:
+        for key in ("atten_mask", "block_table", "actual_seq_kvlen"):
+            assert call.kwargs[key] is first[key]
     event.synchronize.assert_called_once()
     log.info_once.assert_called_once_with("DSpark deferred KV lengths: first_consumer=%s", "eager_mla", scope="process")
