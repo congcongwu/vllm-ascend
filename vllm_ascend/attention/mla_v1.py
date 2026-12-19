@@ -56,6 +56,7 @@ from vllm_ascend.attention.utils import (
     MLA_FLASH_SUPPORTED_Q_HEADS,
     MLAPO_MAX_SUPPORTED_TOKENS,
     AscendCommonAttentionMetadata,
+    DeferredDraftSeqLens,
     PreprocessType,
     ascend_chunked_prefill_workspace_size,
     enabling_mlapo,
@@ -336,6 +337,14 @@ class AscendMLADecodeMetadata:
     # Owned by the metadata builder, so it is None for every model that does
     # not need it.
     nope_zero_rope_cache: dict[tuple, torch.Tensor] | None = None
+    deferred_draft_lens: DeferredDraftSeqLens | None = None
+
+    def resolve_draft_lens(self) -> None:
+        """Materialize the exact post-rejection lengths once before eager FIA."""
+        if self.deferred_draft_lens is not None:
+            self.seq_lens_list = self.deferred_draft_lens.resolve(at_attention=True)
+            self.max_seq_lens = max(self.seq_lens_list)
+            self.deferred_draft_lens = None
 
 
 @dataclass
@@ -674,7 +683,10 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
     ) -> AscendMLAMetadata:
         self._pcp_context = common_attn_metadata.pcp_context
         self._pcp_cache_group_idx = common_attn_metadata.pcp_cache_group_idx
+        deferred = getattr(common_attn_metadata, "deferred_draft_lens", None)
         if self.flashmla_state is not None:
+            if isinstance(deferred, DeferredDraftSeqLens):
+                deferred.resolve()
             return self._build_external_flashmla(common_prefix_len, common_attn_metadata)
         pcp_shard_slot_mapping = (
             common_attn_metadata.slot_mapping if uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp) else None
@@ -719,6 +731,8 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
 
         prefill_metadata = None
         if self.num_prefills > 0:
+            if isinstance(deferred, DeferredDraftSeqLens):
+                deferred.resolve()
             prefill_metadata = self.build_prefill_metadata(common_prefix_len, common_attn_metadata)
 
         decode_metadata = None
@@ -907,7 +921,14 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
 
         # Notice that num_decodes != num_decode_tokens in SpecDecoding Scenario
         actual_seq_lengths_q = query_start_loc_cpu[1 : self.num_decodes + 1].tolist()
-        max_seq_lens = self.seq_lens[: self.num_decodes].max().item()
+        # Do not read the pinned CPU view while the D2H is in flight.
+        deferred = getattr(common_attn_metadata, "deferred_draft_lens", None)
+        if not isinstance(deferred, DeferredDraftSeqLens):
+            deferred = None
+        elif self.num_decodes != num_reqs or self.graph_pad_size > num_reqs:
+            deferred.resolve()
+            deferred = None
+        max_seq_lens = self.seq_lens[: self.num_decodes].max().item() if deferred is None else 0
         self.seq_lens = self.seq_lens[: self.num_decodes]
         input_positions = input_positions[: self.num_decode_tokens]
 
@@ -916,7 +937,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
 
         # NOTE: MTP full graph is incompatible with context parallelism.
         # NOTE: Maybe this block_table change can be removed when graph_pad_size > 1.
-        seq_lens_list = self.seq_lens.tolist()
+        seq_lens_list = self.seq_lens.tolist() if deferred is None else []
 
         if self.graph_pad_size > num_reqs:
             num_token_pad_size = self.graph_pad_size - self.num_decode_tokens
@@ -961,6 +982,8 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             cos=cos,
             nope_zero_rope_cache=self.nope_zero_rope_cache,
         )
+        if deferred is not None:
+            decode_metadata.deferred_draft_lens = deferred
         return decode_metadata
 
     def build_for_cudagraph_capture(
@@ -3158,6 +3181,8 @@ class AscendMLAImpl(MLAAttentionImpl):
             q_pe = _mla_nope_zero_rope(q_nope, rope_dim, zero_rope_cache)
             k_pe = _mla_nope_zero_rope(k_nope, rope_dim, zero_rope_cache)
 
+        if isinstance(decode_meta, AscendMLADecodeMetadata) and decode_meta.deferred_draft_lens is not None:
+            decode_meta.resolve_draft_lens()
         common_kwargs = {
             "num_query_heads": self.num_heads_padded,
             "num_key_value_heads": self.num_kv_heads,

@@ -15,6 +15,7 @@ from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.speculative import SpeculativeConfig
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group, is_v1_kv_transfer_group
 from vllm.forward_context import ForwardContext, get_forward_context
+from vllm.logger import logger
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention, MLACommonMetadataBuilder
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import get_dtype_size
@@ -415,6 +416,30 @@ def uses_pcp_sharded_layout(common_attn_metadata: "AscendCommonAttentionMetadata
     return True
 
 
+class DeferredDraftSeqLens:
+    """One eager draft step's D2H copy, shared across its MLA cache groups."""
+
+    def __init__(self, lengths: torch.Tensor, num_reqs: int, num_reqs_padded: int):
+        # Keep ownership with this step so another batch cannot overwrite a
+        # pending transfer. Only copy live rows, never stale lookahead slots.
+        self.host = torch.zeros(num_reqs_padded, dtype=torch.int32, device="cpu", pin_memory=True)
+        self._ready = torch.npu.Event()
+        self.host[:num_reqs].copy_(lengths[:num_reqs], non_blocking=True)
+        self._ready.record()
+        self._values: list[int] | None = None
+
+    def resolve(self, *, at_attention: bool = False) -> list[int]:
+        if self._values is None:
+            self._ready.synchronize()
+            self._values = self.host.tolist()
+            logger.info_once(
+                "DSpark deferred KV lengths: first_consumer=%s",
+                "eager_mla" if at_attention else "metadata",
+                scope="process",
+            )
+        return self._values
+
+
 @dataclass
 class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     """
@@ -448,6 +473,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # E.g., tensor([0, 1, 2, ...]) indicating token positions in sequence.
     positions: torch.Tensor = None
     positions_cpu: torch.Tensor = None
+    deferred_draft_lens: DeferredDraftSeqLens | None = None
 
     # Current attention state (e.g., ChunkedPrefill, DecodeOnly).
     attn_state: Any = None

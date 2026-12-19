@@ -79,6 +79,7 @@ from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBui
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
+    DeferredDraftSeqLens,
     requires_contiguous_pa_kv_cache,
     supports_strided_mla_cache,
     use_component_major_mla_pd_layout,
@@ -385,6 +386,7 @@ def build_attn_metadata(
     copy_sfa_restore_tails: bool = False,
     draft_layer_names: set[str] | None = None,
     common_metadata_callback=None,
+    deferred_draft_lens: DeferredDraftSeqLens | None = None,
     mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
@@ -508,6 +510,7 @@ def build_attn_metadata(
             is_prefilling,
         )
         common_attn_metadata = AscendCommonAttentionMetadata(
+            deferred_draft_lens=deferred_draft_lens,
             query_start_loc=query_start_loc_gpu,
             query_start_loc_cpu=query_start_loc_cpu,
             seq_lens_cpu=seq_lens_cpu,
@@ -2162,6 +2165,7 @@ def build_attn_metadata_factory(
     is_prefilling,
     seq_lens_cpu=None,
     *,
+    deferred_draft_lens: DeferredDraftSeqLens | None = None,
     attn_state=None,
     parallel_config=None,
     offload_kwargs=None,
@@ -2183,6 +2187,9 @@ def build_attn_metadata_factory(
         kwargs["parallel_config"] = parallel_config
         if seq_lens_cpu is not None:
             kwargs["seq_lens_np"] = seq_lens_cpu.numpy()
+        if deferred_draft_lens is not None:
+            kwargs["deferred_draft_lens"] = deferred_draft_lens
+            kwargs["seq_lens_np"] = deferred_draft_lens.host.numpy()
         if offload_kwargs is not None:
             kwargs.update(offload_kwargs)
         return raw(*args, **kwargs)

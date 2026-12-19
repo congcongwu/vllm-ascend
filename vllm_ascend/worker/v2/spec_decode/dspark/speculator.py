@@ -23,6 +23,7 @@ import torch
 from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dcp_group
+from vllm.logger import logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -34,6 +35,8 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_lay
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
+from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.utils import DeferredDraftSeqLens
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
     initialize_draft_context_chunk,
@@ -64,6 +67,7 @@ from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
 
 class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     _speculator_name = "DSpark"
+    _defer_draft_lens = False
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
     # the mixin's speculator-level logits hook is not used; load_draft_model
     # wraps the draft model's compute_draft_logits to pad the LM-head input to
@@ -76,6 +80,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         return False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+        self._target_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         vllm_config = build_dspark_draft_config(vllm_config)
         super().__init__(vllm_config, device)
         self._lmhead_tp_validate_draft_sampling()
@@ -267,7 +272,23 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
                 self.attn_groups
             )
+            self._configure_deferred_draft_lens()
             install_ascend_dflash_input_preparation()
+
+    def _configure_deferred_draft_lens(self) -> None:
+        target = self.vllm_config.model_config.hf_text_config
+        draft = self.draft_model_config.hf_config
+        architectures = getattr(draft, "architectures", None) or ()
+        glm = "Glm5DSparkForCausalLM" in architectures or (
+            getattr(target, "model_type", None) == "glm_moe_dsa"
+            and any(name in ("DSparkDraftModel", "Qwen3DSparkModel") for name in architectures)
+        )
+        self._defer_draft_lens = (
+            glm
+            and set(self.attn_backends.values()) == {AscendMLABackend}
+            and not (self.use_dcp or self._target_pcp or self.use_flashmla or self.use_a3_mla_sink)
+        )
+        logger.info_once("DSpark deferred KV lengths: eligible=%s", self._defer_draft_lens, scope="process")
 
     def _prepare_draft_dcp_metadata_inputs(
         self, num_reqs: int, num_reqs_padded: int, step: int
@@ -384,12 +405,24 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         # The draft forward may process padded inputs outside FULL graphs, but
         # attention only consumes the tokens owned by real requests there.
         num_tokens = batch_desc.num_tokens if batch_desc.cg_mode == CUDAGraphMode.FULL else int(query_start_loc_np[-1])
-        seq_lens_cpu, is_prefilling = self._prepare_draft_dcp_metadata_inputs(num_reqs, num_reqs_padded, step)
+        deferred = None
+        if (
+            self._defer_draft_lens
+            and batch_desc.cg_mode == CUDAGraphMode.NONE
+            and num_reqs > 0
+            and dcp_local_seq_lens is None
+        ):
+            deferred = DeferredDraftSeqLens(self.input_buffers.seq_lens, num_reqs, num_reqs_padded)
+            seq_lens_cpu = None
+            is_prefilling = torch.zeros(num_reqs_padded, dtype=torch.bool, device="cpu")
+        else:
+            seq_lens_cpu, is_prefilling = self._prepare_draft_dcp_metadata_inputs(num_reqs, num_reqs_padded, step)
         with (
             build_attn_metadata_wrapper(),
             build_attn_metadata_factory(
                 self.input_buffers.positions,
                 num_tokens,
+                deferred_draft_lens=deferred,
                 is_prefilling=is_prefilling,
                 seq_lens_cpu=seq_lens_cpu,
                 attn_state=AscendAttentionState.ChunkedPrefill,

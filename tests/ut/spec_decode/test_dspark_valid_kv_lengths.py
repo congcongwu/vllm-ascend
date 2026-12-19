@@ -14,7 +14,9 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 import vllm_ascend.worker.v2.spec_decode.dspark.speculator as speculator_module
+from vllm_ascend.attention import utils as attention_utils
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.utils import DeferredDraftSeqLens
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 
 
@@ -128,3 +130,58 @@ def test_regular_and_graph_metadata_get_same_exact_cpu_view(monkeypatch, entrypo
     prepare.assert_called_once_with(1, 4, 8)
     assert upper_bound.tolist() == [22666]
     assert decode.actual_seq_lengths_q == [8, 16, 24, 32]
+
+
+def _mock_d2h(monkeypatch):
+    """Use CPU storage and a controllable event in place of NPU DMA."""
+    event = MagicMock()
+    zeros = torch.zeros
+
+    def allocate(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return zeros(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "zeros", allocate)
+    monkeypatch.setattr(torch.npu, "Event", lambda: event)
+    return event
+
+
+def test_deferred_lengths_do_not_reuse_previous_step_or_copy_inactive_rows(monkeypatch):
+    event = _mock_d2h(monkeypatch)
+    log = MagicMock()
+    monkeypatch.setattr(attention_utils, "logger", log)
+    lengths = torch.tensor([110, 98, 99999], dtype=torch.int32)
+    first = DeferredDraftSeqLens(lengths, 2, 3)
+    lengths[0] = 112
+    second = DeferredDraftSeqLens(lengths, 1, 3)
+    event.synchronize.assert_not_called()
+    assert first.resolve() == [110, 98, 0]
+    assert first.resolve(at_attention=True) == [110, 98, 0]
+    log.info_once.assert_called_once_with("DSpark deferred KV lengths: first_consumer=%s", "metadata", scope="process")
+    assert second.resolve() == [112, 0, 0]
+    assert first.resolve() == [110, 98, 0]
+    assert event.synchronize.call_count == 2
+
+
+# 22666 - (161 whole pages * 128 rows) leaves 2058 rows including a masked prefix of three.
+
+
+@pytest.mark.parametrize("arch", ["Glm5DSparkForCausalLM", "DSparkDraftModel", "Qwen3DSparkModel"])
+@pytest.mark.parametrize("parallel", ["none", "pcp", "dcp"])
+def test_defer_only_for_glm_native_mla(arch, parallel):
+    spec = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm_moe_dsa"))
+        ),
+        draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=[arch])),
+        use_dcp=parallel == "dcp",
+        _target_pcp=parallel == "pcp",
+        attn_backends={"draft": AscendMLABackend},
+        use_a3_mla_sink=False,
+        use_flashmla=False,
+    )
+    AscendDSparkSpeculator._configure_deferred_draft_lens(spec)
+    assert spec._defer_draft_lens == (parallel == "none")
+    spec.attn_backends["other"] = object
+    AscendDSparkSpeculator._configure_deferred_draft_lens(spec)
+    assert not spec._defer_draft_lens
