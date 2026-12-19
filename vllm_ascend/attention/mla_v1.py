@@ -37,7 +37,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
-from vllm_ascend.attention.dspark_history_window import restrict_draft_history
+from vllm_ascend.attention.dspark_history_window import DraftHistoryWorkspace, restrict_draft_history
 from vllm_ascend.attention.flashmla import (
     FLASHMLA_BAND_MASK_MODE,
     FLASHMLA_CAUSAL_MASK_MODE,
@@ -338,6 +338,8 @@ class AscendMLADecodeMetadata:
     # not need it.
     nope_zero_rope_cache: dict[tuple, torch.Tensor] | None = None
     deferred_draft_lens: DeferredDraftSeqLens | None = None
+    draft_history_workspace: DraftHistoryWorkspace | None = None
+    draft_history_step: object | None = None
 
     def resolve_draft_lens(self) -> None:
         """Materialize the exact post-rejection lengths once before eager FIA."""
@@ -487,6 +489,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         self.query_lens: torch.Tensor = None
         self.seq_lens: torch.Tensor = None
         self.attn_mask_builder = AttentionMaskBuilder(self.device)
+        self._draft_history_workspace: DraftHistoryWorkspace | None = None
         self.flashmla_state = None
         flashmla_choices = {static_forward_context[name].impl.use_flashmla for name in layer_names}
         a3_choices = {getattr(static_forward_context[name].impl, "use_a3_mla_sink", False) for name in layer_names}
@@ -984,6 +987,10 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         )
         if deferred is not None:
             decode_metadata.deferred_draft_lens = deferred
+            if self._draft_history_workspace is None:
+                self._draft_history_workspace = DraftHistoryWorkspace()
+            decode_metadata.draft_history_workspace = self._draft_history_workspace
+            decode_metadata.draft_history_step = object()
         return decode_metadata
 
     def build_for_cudagraph_capture(
@@ -3217,7 +3224,12 @@ class AscendMLAImpl(MLAAttentionImpl):
                 raise ValueError(
                     "GLM draft_history_window requires eager, non-causal ND MLA without DCP or quantized draft KV."
                 )
-            common_kwargs = restrict_draft_history(common_kwargs, draft_history_window)
+            common_kwargs = restrict_draft_history(
+                common_kwargs,
+                draft_history_window,
+                workspace=decode_meta.draft_history_workspace,
+                step=decode_meta.draft_history_step,
+            )
         # Record the save boundary and release prefetches if the earlier
         # connector wait did not open their load gate.
         record_attention_compute_start()
