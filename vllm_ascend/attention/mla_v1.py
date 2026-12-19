@@ -37,6 +37,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
+from vllm_ascend.attention.dspark_history_window import restrict_draft_history
 from vllm_ascend.attention.flashmla import (
     FLASHMLA_BAND_MASK_MODE,
     FLASHMLA_CAUSAL_MASK_MODE,
@@ -3185,6 +3186,13 @@ class AscendMLAImpl(MLAAttentionImpl):
                 "dequant_scale_value": self.fak_descale_float,
             }
             common_kwargs.update(extra_fa_args)
+        draft_history_window = getattr(self, "draft_history_window", 0)
+        if draft_history_window:
+            if _EXTRA_CTX.capturing or self.fa_quant_layer or self.enable_kv_nz or self.use_dcp or attn_metadata.causal:
+                raise ValueError(
+                    "GLM draft_history_window requires eager, non-causal ND MLA without DCP or quantized draft KV."
+                )
+            common_kwargs = restrict_draft_history(common_kwargs, draft_history_window)
         # Record the save boundary and release prefetches if the earlier
         # connector wait did not open their load gate.
         record_attention_compute_start()
