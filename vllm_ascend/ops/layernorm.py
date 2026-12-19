@@ -93,6 +93,9 @@ class AscendRMSNorm(RMSNorm):
         import torch_npu
 
         if residual is not None:
+            if not self.bias_loaded:
+                x, _, residual = torch_npu.npu_add_rms_norm(x, residual, self.weight, self.variance_epsilon)
+                return x, residual
             if enable_custom_op():
                 x, _, residual = torch.ops._C_ascend.npu_add_rms_norm_bias(
                     x, residual, self.weight, self.bias, self.variance_epsilon

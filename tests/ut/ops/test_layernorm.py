@@ -300,6 +300,7 @@ def _build_ascend_rms_norm(with_bias: bool) -> AscendRMSNorm:
     layer = AscendRMSNorm(hidden_size=8, eps=1e-6)
     if with_bias:
         layer.bias = torch.nn.Parameter(torch.full((8,), 0.25))
+        layer.bias_loaded = True
     return layer
 
 
@@ -324,7 +325,6 @@ def test_ascend_rms_norm_residual_falls_back_to_native_when_custom_ops_disabled(
     expected_x, _, expected_residual = mock_add_rms_norm(x, residual, layer.weight, layer.variance_epsilon)
     if with_bias:
         expected_x = expected_x + layer.bias
-    mock_enable.assert_called_once()
     mock_fused.assert_not_called()
     mock_native.assert_called_once()
     assert torch.allclose(out_x, expected_x)
@@ -340,7 +340,7 @@ def test_ascend_rms_norm_residual_uses_fused_op_when_custom_ops_enabled(
     """With custom ops enabled, the residual path goes through the fused
     npu_add_rms_norm_bias call site with the exact argument order."""
     default_vllm_config.quant_config = None
-    layer = _build_ascend_rms_norm(with_bias=False)
+    layer = _build_ascend_rms_norm(with_bias=True)
     x = torch.randn(4, 8)
     residual = torch.randn(4, 8)
 
@@ -349,5 +349,22 @@ def test_ascend_rms_norm_residual_uses_fused_op_when_custom_ops_enabled(
     mock_enable.assert_called_once()
     mock_fused.assert_called_once_with(x, residual, layer.weight, layer.bias, layer.variance_epsilon)
     mock_native.assert_not_called()
-    assert torch.allclose(out_x, 2 * x)
+    assert torch.allclose(out_x, 2 * x + layer.bias)
     assert torch.allclose(out_residual, 2 * residual)
+
+
+@pytest.mark.parametrize("allocated", [False, True])
+def test_unloaded_norm_bias_uses_native_op(allocated, default_vllm_config):
+    default_vllm_config.quant_config = None
+    layer = _build_ascend_rms_norm(with_bias=allocated)
+    layer.bias_loaded = False
+    x = torch.randn(4, 8)
+    with (
+        patch("vllm_ascend.ops.layernorm.enable_custom_op", return_value=True),
+        patch("torch_npu.npu_add_rms_norm", side_effect=mock_add_rms_norm, create=True) as native,
+        patch("torch.ops._C_ascend.npu_add_rms_norm_bias", create=True) as fused,
+    ):
+        out, _ = layer.forward_oot(x, x)
+    native.assert_called_once()
+    fused.assert_not_called()
+    torch.testing.assert_close(out, 2 * x)
