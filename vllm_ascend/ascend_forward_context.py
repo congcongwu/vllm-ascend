@@ -485,7 +485,12 @@ def select_moe_comm_method(
     mc2_tokens_capacity = get_standard_mc2_capacity(vllm_config.parallel_config.tensor_parallel_size)
     moe_comm_policy = get_current_hardware_profile().moe_comm_policy
     lora_config = getattr(vllm_config, "lora_config", None)
-    if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
+    explicit_method = getattr(get_ascend_config(), "moe_comm_method", "auto")
+    if explicit_method == "allgather":
+        moe_comm_type = MoECommType.ALLGATHER
+    elif explicit_method == "alltoall":
+        moe_comm_type = MoECommType.ALLTOALL
+    elif not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
     elif lora_config is not None and vllm_config.parallel_config.enable_expert_parallel:
         # LoRA + EP requires AlltoAll because the MC2/FusedMC2 paths

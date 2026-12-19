@@ -677,6 +677,7 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
+    moe_comm_method: Literal["auto", "allgather", "alltoall"] = "auto"
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_trace: KVTraceConfig = dataclasses.field(default_factory=KVTraceConfig)
@@ -1039,6 +1040,10 @@ class AscendConfig:
         self.enable_sp_by_pass = vc.model_config is not None and not vc.model_config.enforce_eager and enable_sp_by_pass
 
         self._validate_mc2_comm_alg(vc)
+        if self.moe_comm_method != "auto" and self.enable_fused_mc2:
+            raise ValueError("Explicit moe_comm_method requires enable_fused_mc2=0.")
+        if self.moe_comm_method == "allgather" and vc.lora_config is not None:
+            raise ValueError("MoE LoRA requires moe_comm_method='auto' or 'alltoall'.")
         self._validate_megamoe_shared_expert_fusion(vc)
 
         # mega_moe_max_tokens range (0 = let the MegaMoe operator auto-compute)

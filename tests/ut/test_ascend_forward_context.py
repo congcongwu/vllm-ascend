@@ -882,3 +882,11 @@ def test_prefill_mc2_capacity_keeps_per_rank_operator_limit(monkeypatch, fused, 
     config.speculative_config = None
     afc.set_mc2_tokens_capacity(config, 500, 1)
     assert afc.get_mc2_tokens_capacity() == expected
+
+
+@pytest.mark.parametrize("method, expected", [("allgather", MoECommType.ALLGATHER), ("alltoall", MoECommType.ALLTOALL)])
+def test_glm_explicit_moe_overrides_a5_decode_policy(monkeypatch, method, expected):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5)
+    config = SimpleNamespace(moe_comm_method=method, enable_fused_mc2=0)
+    monkeypatch.setattr(afc, "get_ascend_config", lambda: config)
+    assert afc.select_moe_comm_method(8, _make_vllm_config()) == expected
