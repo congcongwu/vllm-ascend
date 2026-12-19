@@ -492,6 +492,22 @@ def select_moe_comm_method(
         moe_comm_type = MoECommType.ALLTOALL
     elif not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
+    elif getattr(get_ascend_config(), "enable_glm53_ep16_transport", False):
+        # Domain EP transport replaces the MC2 dispatch/combine ops, but it
+        # only supports decode-sized fp4 batches. Fall back to ALLGATHER
+        # beyond the static capacity instead of the flat MC2 ops, which do
+        # not initialize on single-node stacks. The bound is the static
+        # per-rank limit times TP so every DP replica - P and D alike -
+        # reaches the same decision and enters the same collectives.
+        from vllm_ascend.ops.fused_moe.ep16_dispatcher import MAX_DOMAIN_EP_LOCAL_ROWS
+
+        max_rows = MAX_DOMAIN_EP_LOCAL_ROWS * vllm_config.parallel_config.tensor_parallel_size
+        if (num_tokens is not None and num_tokens > max_rows) or (
+            is_draft_model and draft_moe_quant_type != QuantType.W4A4MXFP
+        ):
+            moe_comm_type = MoECommType.ALLGATHER
+        else:
+            moe_comm_type = MoECommType.MC2
     elif lora_config is not None and vllm_config.parallel_config.enable_expert_parallel:
         # LoRA + EP requires AlltoAll because the MC2/FusedMC2 paths
         # Ascend MoE LoRA cannot patch FusedMC2 path for dispatch_ffn_combine/mega_moe

@@ -716,6 +716,7 @@ class AscendConfig:
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_mc2: int = 0
+    enable_glm53_ep16_transport: bool = False
     # Derived from enable_fused_mc2=3: MegaMoE runs the shared expert inside
     # the operator instead of the separate shared-expert forward. enable_fused_mc2=2
     # keeps the shared expert separate. Internal flag, not user-settable.
@@ -786,6 +787,9 @@ class AscendConfig:
         if self.enable_fused_mc2 in (0, 1):
             # When enable_fused_mc2=1, roll back to dispatch_ffn_combine.
             self._megamoe_supported = False
+        elif self.enable_fused_mc2 == 2 and self.enable_glm53_ep16_transport:
+            self._megamoe_supported = False
+            self.enable_fused_mc2 = 0
         elif self.enable_fused_mc2 in (2, 3):
             # =2: MegaMoe with the shared expert kept separate; =3: MegaMoe
             # with the shared expert fused into the operator.
@@ -1039,6 +1043,29 @@ class AscendConfig:
         enable_sp_by_pass = False
         self.enable_sp_by_pass = vc.model_config is not None and not vc.model_config.enforce_eager and enable_sp_by_pass
 
+        if self.enable_glm53_ep16_transport and vc.model_config is not None:
+            parallel = vc.parallel_config
+            architecture = getattr(vc.model_config, "architecture", "")
+            if (
+                not is_950()
+                or architecture != "GlmMoeDsaForCausalLM"
+                # 混合分域通信先限定为 PP1、PCP1；每个 DP 副本的 TP 分片
+                # 必须覆盖完整的四卡 UB 域。
+                or parallel.pipeline_parallel_size != 1
+                or parallel.prefill_context_parallel_size != 1
+                or parallel.tensor_parallel_size % 4
+                or not parallel.enable_expert_parallel
+                or parallel.expert_placement_strategy != "linear"
+                or self.enable_fused_mc2
+                or self.get_mc2_comm_alg() == "hierarchy"
+                or self.moe_comm_method != "auto"
+                or vc.lora_config is not None
+            ):
+                raise ValueError(
+                    "GLM-5.3 grouped domain EP requires GlmMoeDsaForCausalLM on 950PR, "
+                    "PP1, PCP1, a TP size that is a multiple of 4, linear EP, "
+                    "moe_comm_method='auto', flat MC2 and no LoRA."
+                )
         self._validate_mc2_comm_alg(vc)
         if self.moe_comm_method != "auto" and self.enable_fused_mc2:
             raise ValueError("Explicit moe_comm_method requires enable_fused_mc2=0.")

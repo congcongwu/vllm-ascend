@@ -1090,6 +1090,12 @@ class NPUWorker(GPUWorker):
         return output
 
     def load_model(self) -> None:
+        if getattr(get_ascend_config(), "enable_glm53_ep16_transport", False):
+            from vllm._aiter_ops import rocm_aiter_ops
+
+            # Enable the shared expert before weight layout selection, only
+            # on the dedicated GLM domain worker. Never change import defaults.
+            rocm_aiter_ops.is_fusion_moe_shared_experts_enabled = lambda: True
         if self.vllm_config.model_config.enable_sleep_mode:
             allocator = CaMemAllocator.get_instance()
             assert allocator.get_current_usage() == 0, "Sleep mode can only be used for one instance per process."
