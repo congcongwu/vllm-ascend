@@ -11,6 +11,13 @@ from vllm_ascend.worker.v2 import pp_transport
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 
 
+def test_rank_local_topk_skips_pipeline_all_gather():
+    assert pp_transport.get_pp_topk_all_gather_overrides(rank_local=True) == {
+        "pp_transport_topk_indices_0": False,
+    }
+    assert pp_transport.get_pp_topk_all_gather_overrides(rank_local=False) is None
+
+
 @pytest.mark.parametrize(
     "indexer_type,use_index_cache,pattern,expected",
     [
@@ -122,3 +129,13 @@ def test_kimi_k3_dspark_pp_supports_all_target_aliases(architecture):
 )
 def test_kimi_k3_dspark_pp_support_stays_scoped(config):
     assert resolve_spec_pp_support(config) is None
+
+
+def test_dspark_pp_keeps_empty_groups_without_allocating_foreign_draft_cache():
+    groups = [SimpleNamespace(layer_names=["target"]), SimpleNamespace(layer_names=[])]
+    target, draft = (SimpleNamespace(layers=[name]) for name in ("target", "draft"))
+    config = SimpleNamespace(kv_cache_groups=groups, kv_cache_tensors=[target, draft])
+    stage = pp_transport.local_dspark_cache_config(config)
+    assert stage.kv_cache_groups == groups
+    assert stage.kv_cache_tensors == [target]
+    assert config.kv_cache_tensors == [target, draft]

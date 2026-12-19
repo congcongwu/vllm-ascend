@@ -1037,6 +1037,12 @@ class NPUWorker(GPUWorker):
                 handle.wait()
             self._pp_send_work = []  # type: ignore[var-annotated]
 
+        from vllm_ascend.worker.v2.pp_transport import get_pp_topk_all_gather_overrides
+
+        topk_overrides = get_pp_topk_all_gather_overrides(
+            getattr(self.model_runner, "dcp_size", 1) > 1
+            and self.vllm_config.model_config.hf_text_config.model_type == "glm_moe_dsa"
+        )
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
         if forward_pass and not get_pp_group().is_first_rank:
@@ -1045,7 +1051,7 @@ class NPUWorker(GPUWorker):
             else:
                 all_gather_group = get_tp_group()
             tensor_dict, comm_handles, comm_postprocess = get_pp_group().irecv_tensor_dict(
-                all_gather_group=all_gather_group
+                all_gather_group=all_gather_group, all_gather_tensors=topk_overrides
             )
             assert tensor_dict is not None
             intermediate_tensors = AsyncIntermediateTensors(
@@ -1073,6 +1079,7 @@ class NPUWorker(GPUWorker):
         self._pp_send_work = get_pp_group().isend_tensor_dict(
             output.tensors,
             all_gather_group=all_gather_group,
+            all_gather_tensors=topk_overrides,
         )
 
         # Model Runner V2 has no kv_connector_output to propagate from
@@ -1488,6 +1495,16 @@ class NPUWorker(GPUWorker):
             and get_layerwise_gva_config(self.vllm_config.kv_transfer_config) is not None
         ):
             kv_cache_config.dflash_draft_layer_names = tuple(sorted(speculator.draft_attn_layer_names))
+        if (
+            speculative is not None
+            and speculative.method == "dspark"
+            and self.vllm_config.parallel_config.pipeline_parallel_size > 1
+        ):
+            # Empty PP groups retain scheduler IDs, but their backing tensors
+            # belong to a different stage and must not reach this connector.
+            from vllm_ascend.worker.v2.pp_transport import local_dspark_cache_config
+
+            kv_cache_config = local_dspark_cache_config(kv_cache_config)
         # Plan from this rank's native descriptors before connectors bind to the cache.
         reuse_layout = plan_layerwise_cache_reuse(kv_cache_config, self.vllm_config)
         if reuse_layout is not None:

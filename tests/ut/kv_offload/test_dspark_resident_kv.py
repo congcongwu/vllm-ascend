@@ -234,7 +234,7 @@ def test_worker_registers_draft_ownership_before_sfa_or_layerwise_connector_cons
     )
     worker.vllm_config = SimpleNamespace(
         speculative_config=SimpleNamespace(method=method),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, pipeline_parallel_size=1),
         kv_transfer_config=transfer,
         model_config=SimpleNamespace(enable_sleep_mode=False, hf_config=SimpleNamespace()),
     )
