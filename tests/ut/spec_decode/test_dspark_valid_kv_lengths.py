@@ -163,9 +163,6 @@ def test_deferred_lengths_do_not_reuse_previous_step_or_copy_inactive_rows(monke
     assert event.synchronize.call_count == 2
 
 
-# 22666 - (161 whole pages * 128 rows) leaves 2058 rows including a masked prefix of three.
-
-
 @pytest.mark.parametrize("arch", ["Glm5DSparkForCausalLM", "DSparkDraftModel", "Qwen3DSparkModel"])
 @pytest.mark.parametrize("parallel", ["none", "pcp", "dcp"])
 def test_defer_only_for_glm_native_mla(arch, parallel):
@@ -185,3 +182,49 @@ def test_defer_only_for_glm_native_mla(arch, parallel):
     spec.attn_backends["other"] = object
     AscendDSparkSpeculator._configure_deferred_draft_lens(spec)
     assert not spec._defer_draft_lens
+
+
+def test_history_provider_updates_padded_table_and_mask_once_per_group(monkeypatch):
+    from vllm_ascend.attention.dspark_history_window import DraftHistoryGraph
+    from vllm_ascend.attention.mla_v1 import AscendMLADecodeMetadata, MLAParamProvider
+
+    event = _mock_d2h(monkeypatch)
+    graph = DraftHistoryGraph(2048, 7, 128)
+    table = torch.arange(512, dtype=torch.int32).view(2, 256)
+    graph.bind(SimpleNamespace(block_table=table, actual_seq_lengths_q=[7, 14]), capture=True)
+    decode = AscendMLADecodeMetadata.__new__(AscendMLADecodeMetadata)
+    decode.block_table = table
+    decode.actual_seq_lengths_q = [7, 14]
+    decode.pending_draft_graph = graph
+    decode.deferred_draft_lens = DeferredDraftSeqLens(torch.tensor([22666, 99999], dtype=torch.int32), 1, 2)
+    event.synchronize.assert_not_called()
+    for name in ("a", "b"):
+        params = MLAParamProvider(name, is_draft_model=True).resolve({name: SimpleNamespace(decode=decode)})
+        assert params["actual_seq_kvlen"] == [2058, 0]
+        assert params["block_table"] is graph.buffers[2][0]
+        assert params["block_table"][0, 0] == 161
+        assert params["atten_mask"] is graph.buffers[2][1]
+        assert params["atten_mask"].sum() == 21
+    event.synchronize.assert_called_once()
+
+
+def test_history_replay_waits_on_producers_before_launch_but_resolves_after(monkeypatch):
+    from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import (
+        DFlashAclGraphManager,
+        DFlashCudaGraphManager,
+        UpdatableGraph,
+    )
+
+    calls = []
+    manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
+    graph = MagicMock(spec=UpdatableGraph)
+    graph.resolve_tasks.side_effect = lambda source: calls.append("resolve")
+    graph.update.side_effect = lambda *args: calls.append("update")
+    manager.graphs = {"desc": graph}
+    manager.speculator = SimpleNamespace(_history_graphs={"a": object()})
+    manager.update_stream = SimpleNamespace(wait_stream=lambda src: calls.append("wait"))
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: object())
+    monkeypatch.setattr(torch.npu, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", lambda self, desc: calls.append("replay"))
+    manager._updatable_graph_replay("desc", [{}])
+    assert calls == ["wait", "replay", "resolve", "update"]

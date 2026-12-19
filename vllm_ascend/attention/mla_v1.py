@@ -37,7 +37,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
-from vllm_ascend.attention.dspark_history_window import DraftHistoryWorkspace, restrict_draft_history
+from vllm_ascend.attention.dspark_history_window import DraftHistoryGraph, DraftHistoryWorkspace, restrict_draft_history
 from vllm_ascend.attention.flashmla import (
     FLASHMLA_BAND_MASK_MODE,
     FLASHMLA_CAUSAL_MASK_MODE,
@@ -341,6 +341,20 @@ class AscendMLADecodeMetadata:
     draft_history_workspace: DraftHistoryWorkspace | None = None
     draft_history_step: object | None = None
 
+    draft_graph_mask: torch.Tensor | None = None
+    pending_draft_graph: DraftHistoryGraph | None = None
+
+    def prepare_draft_graph_inputs(self) -> None:
+        """Run once per cache group on the FIA update stream before its first event."""
+        graph = self.pending_draft_graph
+        if graph is None:
+            return
+        if self.deferred_draft_lens is not None:
+            self.seq_lens_list = self.deferred_draft_lens.resolve()
+            self.deferred_draft_lens = None
+        graph.bind(self, capture=False)
+        self.pending_draft_graph = None
+
     def resolve_draft_lens(self) -> None:
         """Materialize the exact post-rejection lengths once before eager FIA."""
         if self.deferred_draft_lens is not None:
@@ -489,6 +503,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         self.query_lens: torch.Tensor = None
         self.seq_lens: torch.Tensor = None
         self.attn_mask_builder = AttentionMaskBuilder(self.device)
+        self.draft_history_graph: DraftHistoryGraph | None = None
         self._draft_history_workspace: DraftHistoryWorkspace | None = None
         self.flashmla_state = None
         flashmla_choices = {static_forward_context[name].impl.use_flashmla for name in layer_names}
@@ -1013,7 +1028,12 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             assert capture_metadata.max_query_len <= self.reorder_batch_threshold
             return self._build_external_flashmla(0, capture_metadata, retain_for_graph=True)
         # Keep backend-specific PCP context on the same build path as replay.
-        return self.build(0, capture_metadata, **kwargs)
+        metadata = self.build(0, capture_metadata, **kwargs)
+        if self.draft_history_graph is not None:
+            if metadata.decode is None or metadata.causal or metadata.num_prefills:
+                raise ValueError("DSpark graph capture requires non-causal decode-only MLA.")
+            self.draft_history_graph.bind(metadata.decode, capture=True)
+        return metadata
 
     def build_for_graph_capture(
         self,
@@ -1066,13 +1086,19 @@ class MLAParamProvider:
         decode = attn_metadata[self.layer_name].decode
         assert decode is not None
         if self.is_draft_model:
+            if isinstance(decode, AscendMLADecodeMetadata) and decode.pending_draft_graph is not None:
+                decode.prepare_draft_graph_inputs()
             actual_seq_qlen = decode.actual_seq_lengths_q
             block_table = decode.block_table
-            return {
+            draft_params = {
                 "actual_seq_qlen": actual_seq_qlen,
                 "actual_seq_kvlen": decode.seq_lens_list + [0] * (len(actual_seq_qlen) - len(decode.seq_lens_list)),
                 "block_table": block_table,
             }
+
+            if isinstance(decode, AscendMLADecodeMetadata) and decode.draft_graph_mask is not None:
+                draft_params["atten_mask"] = decode.draft_graph_mask
+            return draft_params
 
         assert self.num_tokens is not None
         num_sequences = self.num_tokens
@@ -3220,16 +3246,27 @@ class AscendMLAImpl(MLAAttentionImpl):
             common_kwargs.update(extra_fa_args)
         draft_history_window = getattr(self, "draft_history_window", 0)
         if draft_history_window:
-            if _EXTRA_CTX.capturing or self.fa_quant_layer or self.enable_kv_nz or self.use_dcp or attn_metadata.causal:
+            if self.fa_quant_layer or self.enable_kv_nz or self.use_dcp or attn_metadata.causal:
                 raise ValueError(
-                    "GLM draft_history_window requires eager, non-causal ND MLA without DCP or quantized draft KV."
+                    "GLM draft_history_window requires non-causal ND MLA without DCP or quantized draft KV."
                 )
-            common_kwargs = restrict_draft_history(
-                common_kwargs,
-                draft_history_window,
-                workspace=decode_meta.draft_history_workspace,
-                step=decode_meta.draft_history_step,
-            )
+            graph_mask = getattr(decode_meta, "draft_graph_mask", None)
+            if graph_mask is not None:
+                # Both warmup and capture read fixed inputs. Recording the eager
+                # window writes here would overwrite the new values on replay.
+                if input_layout != "TND_NTD" or graph_mask.shape[-1] != block_size * decode_meta.block_table.shape[1]:
+                    raise ValueError("Incompatible DSpark graph MLA layout or cache block size.")
+                attn_mask = graph_mask
+                common_kwargs["atten_mask"] = attn_mask
+            else:
+                if _EXTRA_CTX.capturing:
+                    raise ValueError("GLM draft history capture requires preallocated graph inputs.")
+                common_kwargs = restrict_draft_history(
+                    common_kwargs,
+                    draft_history_window,
+                    workspace=decode_meta.draft_history_workspace,
+                    step=decode_meta.draft_history_step,
+                )
         # Record the save boundary and release prefetches if the earlier
         # connector wait did not open their load gate.
         record_attention_compute_start()

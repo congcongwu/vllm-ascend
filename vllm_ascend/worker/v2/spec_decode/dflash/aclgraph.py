@@ -149,6 +149,15 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
     def _updatable_graph_replay(self, desc, draft_attn_metadatas):
         graph = self.graphs[desc]
         assert isinstance(graph, UpdatableGraph)
+        if getattr(self.speculator, "_history_graphs", None):
+            # Order updates after the producers, never after the graph waiting
+            # on our first FIA event. Overlap the D2H wait with the graph prefix.
+            self.update_stream.wait_stream(torch.npu.current_stream())
+            ret = super().run_fullgraph(desc)
+            with torch.npu.stream(self.update_stream):
+                resolved_tasks = graph.resolve_tasks(ContextSource(draft_attn_metadatas[0]))
+            graph.update(self.update_stream, resolved_tasks)
+            return ret
         resolved_tasks = graph.resolve_tasks(ContextSource(draft_attn_metadatas[0]))
         if (
             not resolved_tasks

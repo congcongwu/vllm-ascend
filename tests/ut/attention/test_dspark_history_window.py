@@ -4,6 +4,7 @@
 
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -135,6 +136,71 @@ def _inputs(table, lengths, width=7):
         sparse_mode=0,
         atten_mask=None,
     )
+
+
+def _graph_decode(table, lengths, width):
+    return SimpleNamespace(
+        block_table=table,
+        actual_seq_lengths_q=[width * (i + 1) for i in range(len(lengths))],
+        seq_lens_list=lengths,
+    )
+
+
+@pytest.mark.parametrize("width,window,block", [(3, 512, 64), (7, 2048, 128), (8, 4097, 128), (5, 9, 16)])
+def test_graph_replay_refreshes_every_offset_and_keeps_capture_addresses(window_module, width, window, block):
+    graph = window_module.DraftHistoryGraph(window, width, block)
+    source = torch.arange(4 * 128, dtype=torch.int32).view(4, 128)
+    pages = (window + width + 2 * block - 2) // block
+    captured = {}
+    for batch in (4, 1, 2):
+        dummy = _graph_decode(source[:batch], [width] * batch, width)
+        graph.bind(dummy, capture=True)
+        assert dummy.block_table.shape == (batch, pages)
+        assert dummy.draft_graph_mask.shape == (batch, 1, width, pages * block)
+        assert not dummy.draft_graph_mask.any()
+        captured[batch] = dummy
+    assert len({m.block_table.data_ptr() for m in captured.values()}) == 3
+
+    # Repeat the same length after replacing the physical page IDs. Follow a
+    # partial page with aligned, short and fully inactive rows in each bucket.
+    for offset in [*range(block), block - 1, 0, -window, None]:
+        source.add_(1)
+        original = source.clone()
+        for batch in (1, 4, 2):
+            length = 0 if offset is None else width + window + offset
+            lengths = [length, 0, width, width + window + 2 * block][:batch]
+            metadata = _graph_decode(source[:batch], lengths, width)
+            graph.bind(metadata, capture=False)
+            assert metadata.block_table is captured[batch].block_table
+            assert metadata.draft_graph_mask is captured[batch].draft_graph_mask
+            for i, end in enumerate(lengths):
+                first = max(0, end - width - window)
+                page, left = divmod(first, block)
+                last = (end + block - 1) // block
+                assert metadata.seq_lens_list[i] == end - page * block
+                assert torch.equal(metadata.block_table[i, : last - page], source[i, page:last])
+                assert not metadata.block_table[i, last - page :].any()
+                assert metadata.draft_graph_mask[i, :, :, :left].all()
+                assert not metadata.draft_graph_mask[i, :, :, left:].any()
+        assert torch.equal(original, source)
+
+
+def test_graph_rejects_wrong_bucket_width_extent_and_overflow(window_module):
+    graph = window_module.DraftHistoryGraph(2048, 7, 128)
+    table = torch.zeros(2, 64, dtype=torch.int32)
+    graph.bind(_graph_decode(table, [7, 7], 7), capture=True)
+    with pytest.raises(RuntimeError, match="No captured"):
+        graph.bind(_graph_decode(table[:1], [7], 7), capture=False)
+    for rows, lengths, width in [
+        (table, [7, 7], 5),
+        (table, [7, 8193], 7),
+        (table, [7, 6], 7),
+        (table[:, :2], [7, 7], 7),
+        (table.long(), [7, 7], 7),
+        (table[:1], [7, 7], 7),
+    ]:
+        with pytest.raises(ValueError):
+            graph.bind(_graph_decode(rows, lengths, width), capture=False)
 
 
 def test_static_window_matches_eager_across_page_boundaries_and_rejections(window_module, select):
