@@ -126,6 +126,175 @@ def test_generic_glm_draft_keeps_dcp_synchronous(monkeypatch):
     assert not spec._defer_draft_lens
 
 
+def _history_spec():
+    spec = _spec([22666, 99999])
+    spec._defer_draft_lens = True
+    spec.num_query_per_req = 7
+    spec.speculative_config = SimpleNamespace(
+        enforce_eager=False, disable_padded_drafter_batch=False, use_eagle=lambda: False
+    )
+    spec.block_tables = SimpleNamespace(kernel_block_sizes=[128])
+    spec._group_causal = {0: False}
+    builder = mla.AscendMLAMetadataBuilder.__new__(mla.AscendMLAMetadataBuilder)
+    builder.flashmla_state = None
+    builder.use_dcp = False
+    builder.reorder_batch_threshold = 8
+    names = [f"draft.{i}" for i in range(5)]
+    spec.attn_groups = [[SimpleNamespace(layer_names=names, get_metadata_builder=lambda _: builder)]]
+    impls = {
+        name: SimpleNamespace(draft_history_window=2048, fa_quant_layer=False, enable_kv_nz=False, use_pcp=False)
+        for name in names
+    }
+    return spec, builder, impls
+
+
+@pytest.mark.parametrize("case", ["eager", "disabled", "mixed", "causal", "dcp", "pcp", "nz", "quant", "flashmla"])
+def test_graph_window_fallback_leaves_other_builders_untouched(case):
+    spec, builder, impls = _history_spec()
+    if case == "eager":
+        spec.speculative_config.enforce_eager = True
+    elif case == "disabled":
+        for impl in impls.values():
+            impl.draft_history_window = 0
+    elif case == "mixed":
+        impls["draft.2"].draft_history_window = 1024
+    elif case == "causal":
+        spec._group_causal = True
+    elif case == "dcp":
+        spec._defer_draft_lens = False
+    elif case == "pcp":
+        impls["draft.0"].use_pcp = True
+    elif case == "nz":
+        impls["draft.0"].enable_kv_nz = True
+    elif case == "quant":
+        impls["draft.2"].fa_quant_layer = True
+    else:
+        builder.flashmla_state = object()
+    spec._configure_history_graphs(impls)
+    assert spec._history_graphs is None
+    assert builder.draft_history_graph is None
+    assert spec._history_requires_eager == (case not in ("disabled", "eager"))
+
+
+def _decode(table, lengths):
+    return mla.AscendMLADecodeMetadata(
+        input_positions=torch.arange(14),
+        block_table=table,
+        seq_lens=torch.tensor(lengths),
+        max_seq_lens=max(lengths, default=0),
+        seq_lens_list=lengths,
+        actual_seq_lengths_q=[7, 14],
+    )
+
+
+def test_capture_records_static_fia_inputs_without_recording_window_writes(monkeypatch):
+    spec, builder, impls = _history_spec()
+    spec._configure_history_graphs(impls)
+    decode = _decode(torch.zeros((2, 256), dtype=torch.int32), [7, 7])
+    builder.draft_history_graph.bind(decode, capture=True)
+    metadata = SimpleNamespace(decode=decode, causal=False, attn_state=mla.AscendAttentionState.ChunkedPrefill)
+    impl = mla.AscendMLAImpl.__new__(mla.AscendMLAImpl)
+    impl.num_heads = impl.num_heads_padded = impl.num_kv_heads = 1
+    impl.kv_lora_rank = impl.qk_rope_head_dim = 4
+    impl.enable_kv_nz = impl.fa_quant_layer = impl.use_dcp = False
+    impl.head_padding = 0
+    impl.scale = 1.0
+    impl.speculative_config = spec.speculative_config
+    impl._v_up_proj = lambda x: x
+    impl.draft_history_window = 2048
+    inputs = mla.DecodeMLAPreprocessResult(*(torch.zeros(n, 1, 4) for n in (14, 14, 128, 128)))
+    ctx = SimpleNamespace(capturing=True, is_draft_model=True, is_draft_model_prefill=False)
+    params = SimpleNamespace(attn_params={14: []}, handles={14: []}, events={14: []}, workspaces={14: object()})
+    monkeypatch.setattr(mla, "_EXTRA_CTX", ctx)
+    monkeypatch.setattr(mla, "get_draft_graph_params", lambda: params)
+    monkeypatch.setattr(mla, "weak_ref_tensors", lambda x: x)
+    monkeypatch.setattr(mla, "record_attention_compute_start", MagicMock())
+    monkeypatch.setattr(mla, "restrict_draft_history", MagicMock(side_effect=AssertionError("eager window in capture")))
+    monkeypatch.setattr(mla.torch_npu, "npu", MagicMock())
+    for name in ("ExternalEvent", "graph_task_group_begin", "graph_task_group_end"):
+        monkeypatch.setattr(torch.npu, name, MagicMock(), raising=False)
+    fia = MagicMock()
+    monkeypatch.setattr(mla.torch_npu, "npu_fused_infer_attention_score_v2", fia, raising=False)
+    impl._forward_decode(inputs, 128, metadata)
+    assert params.attn_params[14][0][7] is fia.out.call_args.kwargs["atten_mask"] is decode.draft_graph_mask
+    assert params.attn_params[14][0][10] is fia.out.call_args.kwargs["block_table"] is decode.block_table
+    assert fia.out.call_args.kwargs["actual_seq_kvlen"] == [2182, 2182]
+    decode.draft_graph_mask = None
+    with pytest.raises(ValueError, match="preallocated"):
+        impl._forward_decode(inputs, 128, metadata)
+
+
+def test_graph_replay_uses_one_transfer_and_one_window_for_five_fia_updates(monkeypatch):
+    spec, builder, impls = _history_spec()
+    spec._configure_history_graphs(impls)
+    assert spec.supports_decode_metadata_update is False
+    table = torch.arange(512, dtype=torch.int32).reshape(2, 256)
+    dummy = _decode(table, [32768, 32768])
+    builder.build = MagicMock(return_value=SimpleNamespace(decode=dummy, causal=False, num_prefills=0))
+    common = SimpleNamespace(num_reqs=2, num_actual_tokens=14, max_query_len=7, attn_state=None)
+    builder.build_for_cudagraph_capture(common)
+    assert dummy.block_table.shape == (2, 18)
+    assert dummy.draft_graph_mask.shape == (2, 1, 7, 2304)
+
+    event = _mock_d2h(monkeypatch)
+    spec.input_batch = SimpleNamespace(num_reqs=1)
+    spec.vllm_config = SimpleNamespace(parallel_config=object())
+    monkeypatch.setattr(AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
+    monkeypatch.setattr(speculator_module, "build_attn_metadata_wrapper", nullcontext)
+    factory = MagicMock(return_value=nullcontext())
+    monkeypatch.setattr(speculator_module, "build_attn_metadata_factory", factory)
+    decode = _decode(table, [])
+    decode.actual_seq_lengths_q = [7, 7]
+    metadata = {key: SimpleNamespace(decode=decode) for key in impls}
+    parent = MagicMock(return_value=metadata)
+    monkeypatch.setattr(DSparkSpeculator, "_build_attn_metadata", parent)
+    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=14, num_reqs=2)
+    bound = torch.tensor([99999])
+    spec._build_attn_metadata(1, desc, np.array([0, 7]), bound, 7, False)
+    decode.deferred_draft_lens = factory.call_args.kwargs["deferred_draft_lens"]
+    event.record.assert_called_once()
+    prepared = spec.build_draft_attn_metadatas(2, bound)
+    parent.assert_called_once()
+    event.synchronize.assert_not_called()
+    with pytest.raises(RuntimeError, match="fresh FULL"):
+        spec.build_draft_attn_metadatas(2, bound)
+
+    # Use the real MLA update loop. The graph has already been submitted and
+    # each layer's wait is released only after its own FIA task update.
+    monkeypatch.setattr(mla, "_EXTRA_CTX", SimpleNamespace(is_draft_model=True, is_draft_model_prefill=False))
+    monkeypatch.setattr(torch.npu, "stream", lambda _: nullcontext())
+    monkeypatch.setattr(torch.npu, "graph_task_update_begin", MagicMock(), raising=False)
+    monkeypatch.setattr(torch.npu, "graph_task_update_end", MagicMock(), raising=False)
+    fia = MagicMock()
+    monkeypatch.setattr(mla.torch_npu, "npu_fused_infer_attention_score_v2", fia, raising=False)
+    param = (None,) * 7 + (dummy.draft_graph_mask, 0, 1.0, dummy.block_table, 128) + (None,) * 6
+    events = [MagicMock() for _ in impls]
+    params = SimpleNamespace(
+        attn_params={14: [param] * 5}, handles={14: list(range(5))}, events={14: events}, workspaces={}
+    )
+    monkeypatch.setattr(mla, "get_draft_graph_params", lambda: params)
+    graph = builder.draft_history_graph
+    graph.bind = MagicMock(wraps=graph.bind)
+    stream = object()
+    mla.AscendMLAImpl.update_graph_params(
+        stream, None, 14, speculative_config=spec.speculative_config, draft_attn_metadatas=prepared
+    )
+    graph.bind.assert_called_once_with(decode, capture=False)
+    event.synchronize.assert_called_once()
+    assert fia.out.call_count == 5
+    for call, ready in zip(fia.out.call_args_list, events):
+        ready.record.assert_called_once_with(stream)
+        assert call.kwargs["actual_seq_kvlen"] == [2058, 0]
+        assert call.kwargs["actual_seq_qlen"] == [7, 14]
+        assert call.kwargs["block_table"] is dummy.block_table
+        assert call.kwargs["atten_mask"] is dummy.draft_graph_mask
+    assert dummy.block_table[0, 0] == 161
+    assert dummy.draft_graph_mask[0, :, :, :3].all()
+    assert not dummy.draft_graph_mask[0, :, :, 3:].any()
+    assert not dummy.draft_graph_mask[1].any()
+    assert not dummy.block_table[1].any()
+
+
 @pytest.mark.parametrize("entrypoint", ["regular", "ACL_update"])
 def test_regular_and_graph_metadata_get_same_exact_cpu_view(monkeypatch, entrypoint):
     spec = _spec([22666, 99999, 99999, 99999])

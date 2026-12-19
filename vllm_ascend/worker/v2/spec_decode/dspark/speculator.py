@@ -35,6 +35,7 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
+from vllm_ascend.attention.dspark_history_window import DraftHistoryGraph
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.utils import DeferredDraftSeqLens
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
@@ -60,6 +61,9 @@ from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
 class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     _speculator_name = "DSpark"
     _defer_draft_lens = False
+    _history_graphs: dict[str, DraftHistoryGraph] | None = None
+    _pending_graph_metadata: dict[str, Any] | None = None
+    _history_requires_eager = False
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
     # the mixin sample_draft alignment is not used; instead load_draft_model
     # wraps the draft model's compute_draft_logits to pad the LM-head input to
@@ -139,7 +143,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         model.compute_draft_logits = aligned
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        if self.speculative_config.enforce_eager:
+        if self.speculative_config.enforce_eager or self._history_requires_eager:
             cudagraph_mode = CUDAGraphMode.NONE
         super().init_cudagraph_manager(cudagraph_mode)
         # The Ascend graph manager is patched onto the upstream module and
@@ -147,6 +151,14 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         # It needs this speculator to update full-graph params, so set it here.
         self.query_cudagraph_manager.speculator = self
         self.query_cudagraph_manager.update_stream = self.update_stream
+        if self._history_graphs:
+            logger.info_once(
+                "DSpark history ACL graph: query_width=%d capture_tokens=%s groups=%d",
+                self.num_query_per_req,
+                tuple(self.query_cudagraph_manager.capture_sizes),
+                len(self._history_graphs),
+                scope="process",
+            )
 
     @torch.inference_mode()
     def get_draft_context_group_layout(self) -> tuple[tuple[int, ...], tuple[int, ...], dict[int, int]]:
@@ -234,6 +246,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             self._context_slot_mappings = self._context_slot_mappings.to(torch.int32)  # type: ignore[has-type]
             # npu needs attn_backends to update full graph params in run_fullgraph.
             attn_backends: dict[str, type[AttentionBackend]] = {}
+            draft_impls = {}
             active_layer_names = self.draft_attn_layer_names
             for kv_cache_group_spec in kv_cache_config.kv_cache_groups:
                 layer_names = kv_cache_group_spec.layer_names
@@ -247,6 +260,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
                 for layer_name in layer_names:
                     attn_backends[layer_name] = attn_layers[layer_name].get_attn_backend()
+                    draft_impls[layer_name] = getattr(attn_layers[layer_name], "impl", None)
 
             self.attn_backends = attn_backends
             backend = _get_graph_update_backend(self.attn_groups)
@@ -257,10 +271,45 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             else:
                 self.attn_architecture = None
             self._configure_deferred_draft_lens(backend)
+            self._configure_history_graphs(draft_impls)
             dflash_speculator.prepare_dflash_inputs = prepare_dflash_inputs_factory(  # type: ignore[call-arg]
                 self.vllm_config.cache_config.block_size,
                 block_tables,
             )
+
+    def _configure_history_graphs(self, impls: dict[str, Any]) -> None:
+        """Bind graph inputs to draft-only builders before graph initialization."""
+        self._history_graphs = None
+        self._history_requires_eager = False
+        windows = {name: getattr(impl, "draft_history_window", 0) for name, impl in impls.items()}
+        if not any(windows.values()) or self.speculative_config.enforce_eager:
+            return
+        # A single metadata object serves all layers in an attention group.
+        # Mixed layouts must not accidentally share a cropped table.
+        groups = [(i, group) for i, groups in enumerate(self.attn_groups) for group in groups]
+        if (
+            not self._defer_draft_lens
+            or any(not w for w in windows.values())
+            or any(impl.fa_quant_layer or impl.enable_kv_nz or impl.use_pcp for impl in impls.values())
+            or any(
+                len({windows[name] for name in group.layer_names}) != 1
+                or (self._group_causal if isinstance(self._group_causal, bool) else self._group_causal.get(i, True))
+                or group.get_metadata_builder(0).flashmla_state is not None
+                for i, group in groups
+            )
+        ):
+            self._history_requires_eager = True
+            logger.warning_once("DSpark history ACL graph unavailable for this attention layout. Using eager draft.")
+            return
+        # FULL must still refresh the host lengths and the graph-stable RoPE
+        # cache. The upstream device-only shortcut would skip this hook.
+        self.supports_decode_metadata_update = False
+        self._history_graphs = {}
+        for i, group in groups:
+            name = group.layer_names[0]
+            graph = DraftHistoryGraph(windows[name], self.num_query_per_req, self.block_tables.kernel_block_sizes[i])
+            group.get_metadata_builder(0).draft_history_graph = graph
+            self._history_graphs[name] = graph
 
     def _configure_deferred_draft_lens(self, backend: type[AttentionBackend]) -> None:
         # Speculators can expose a generic DSpark or Qwen wrapper even for
@@ -316,10 +365,29 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             max_model_len=self.max_model_len,
         )
 
-    # Graph capture builds metadata from the padded request shape.
+    # The ACL manager requests the padded metadata immediately before replay.
     def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
         assert self.input_batch is not None
         num_tokens_padded = num_reqs_padded * self.num_query_per_req
+        if self._history_graphs:
+            # Upstream already built the metadata (including the RoPE refresh)
+            # in propose. Consume it once, before DFlashAclGraphManager makes
+            # the update stream wait on the producer and submits graph replay.
+            metadata = self._pending_graph_metadata
+            self._pending_graph_metadata = None
+            if metadata is None:
+                raise RuntimeError("DSpark history replay requires fresh FULL draft metadata.")
+            for name, graph in self._history_graphs.items():
+                decode = metadata[name].decode
+                if decode is None or len(decode.actual_seq_lengths_q) != num_reqs_padded:
+                    raise ValueError("DSpark replay batch does not match the prepared draft metadata.")
+                if num_reqs_padded not in graph.buffers:
+                    raise RuntimeError("DSpark replay requested an uncaptured history batch.")
+                decode.pending_draft_graph = graph
+            logger.info_once(
+                "DSpark history ACL graph: prepared first replay, tokens=%d", num_tokens_padded, scope="process"
+            )
+            return [metadata]
         seq_lens_cpu, is_prefilling = self._prepare_draft_dcp_metadata_inputs(
             self.input_batch.num_reqs, num_reqs_padded, self.num_query_per_req
         )
@@ -383,12 +451,15 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         deferred = None
         if (
             self._defer_draft_lens
-            and batch_desc.cg_mode == CUDAGraphMode.NONE
+            and (
+                batch_desc.cg_mode == CUDAGraphMode.NONE
+                or (self._history_graphs and batch_desc.cg_mode == CUDAGraphMode.FULL)
+            )
             and num_reqs > 0
             and dcp_local_seq_lens is None
         ):
-            # Record on the producer stream before enqueuing RoPE, embeddings
-            # and first-layer projections. Only FIA needs the host values.
+            # Both eager and FULL can submit embeddings and projections before
+            # waiting. FULL consumes this transfer on the FIA update stream.
             deferred = DeferredDraftSeqLens(self.input_buffers.seq_lens, num_reqs, num_reqs_padded)
             seq_lens_cpu = None
             is_prefilling = torch.zeros(num_reqs_padded, dtype=torch.bool)
@@ -419,6 +490,8 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             # FULL replay uses the captured padded Q, so FIA needs cumulative
             # query lengths through every padded request slot.
             self._update_draft_attn_metadata(attn_metadata, num_reqs_padded)
+            if self._history_graphs:
+                self._pending_graph_metadata = attn_metadata
         return attn_metadata
 
     def _update_draft_attn_metadata(self, attn_metadata, num_reqs_padded):
@@ -482,6 +555,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
         self.input_batch = input_batch
+        self._pending_graph_metadata = None
         assert self.input_batch is not None
         # Replicated drafts consume global requests, unlike sharded targets.
         # Adaptive verification also negotiates the draft shape independently.
