@@ -133,6 +133,8 @@ def context_model():
 @pytest.mark.parametrize("mapping_type", ["shared", "list", "tuple"])
 def test_context_kv_uses_draft_rope_and_each_mla_projection(mapping_type):
     model, context = context_model()
+    # The 0.34 loader finalizes the model before precomputing context KV.
+    Glm5DSparkForCausalLM.process_weights_after_loading(SimpleNamespace(model=model))
     positions = torch.tensor([0, 2, 3])
     slots = torch.tensor([5, 6, 7])
     mapping = slots if mapping_type == "shared" else [slots, slots + 10]

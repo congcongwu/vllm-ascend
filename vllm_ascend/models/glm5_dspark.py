@@ -260,6 +260,11 @@ class Glm5DSparkForCausalLM(AscendQwen3DSparkForCausalLM):
     def combine_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.model.combine_hidden_states(hidden_states)
 
+    def process_weights_after_loading(self) -> None:
+        # The inherited DFlash hook packs GQA K/V weights. GLM context KV
+        # uses each layer's MLA projection and has no such packed buffers.
+        return None
+
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         return [layer.self_attn.attn.layer_name for layer in self.model.layers]
 
